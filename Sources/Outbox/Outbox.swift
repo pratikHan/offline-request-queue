@@ -81,7 +81,9 @@ public actor Outbox {
     private var isLoaded = false
     private var wakeTask: Task<Void, Never>?
     private var wakeAt: Date?
-    private var idleWaiters: [CheckedContinuation<Void, Never>] = []
+    private var idleWaiters: [UUID: CheckedContinuation<Void, any Error>] = [:]
+    /// Outcomes so far, so ``flush()`` can report what happened while it ran.
+    private var outcomeCounts = FlushResult(succeeded: 0, failed: 0, deadLettered: 0, remaining: 0)
     /// The latest path from the network monitor, or `nil` before the first report.
     private(set) var networkPath: NetworkPath?
     private var monitorTask: Task<Void, Never>?
@@ -376,6 +378,47 @@ public actor Outbox {
         return (request.allHTTPHeaderFields ?? [:]).filter { !stripped.contains($0.key.lowercased()) }
     }
 
+    // MARK: - Background execution (FR-25)
+
+    /// Sends everything that can be sent now, and returns when nothing is left in flight.
+    ///
+    /// Call it from a `BGAppRefreshTask` or `BGProcessingTask`. It does what ``start()`` does, then
+    /// also sends requests that are backing off after a connectivity failure, since a background
+    /// launch usually means the network is back. Requests waiting because the server asked for a
+    /// delay keep waiting.
+    ///
+    /// When the background task expires, cancel the task that called `flush()`: it then throws
+    /// `CancellationError` at once. Requests already in flight are recorded as in flight, so if the
+    /// app is suspended before they finish, they are sent again on the next launch with the same
+    /// idempotency key.
+    ///
+    /// ```swift
+    /// BGTaskScheduler.shared.register(forTaskWithIdentifier: "com.example.outbox", using: nil) { task in
+    ///     let flush = Task {
+    ///         let result = try await outbox.flush()
+    ///         task.setTaskCompleted(success: result.remaining == 0)
+    ///     }
+    ///     task.expirationHandler = { flush.cancel() }
+    /// }
+    /// ```
+    ///
+    /// - Returns: What happened during the flush, and how many requests are still to be sent.
+    @discardableResult
+    public func flush() async throws -> FlushResult {
+        try await start()
+        let before = outcomeCounts
+        skipConnectivityBackoff()
+        pump()
+        try await waitUntilIdle()
+
+        var result = outcomeCounts
+        result.succeeded -= before.succeeded
+        result.failed -= before.failed
+        result.deadLettered -= before.deadLettered
+        result.remaining = requests.values.filter { $0.state == .pending || $0.state == .inFlight }.count
+        return result
+    }
+
     // MARK: - Loading
 
     private func ensureLoaded() async throws {
@@ -433,12 +476,17 @@ public actor Outbox {
         networkPath = path
         guard path != previous, configuration.networkPolicy.allows(path) else { return }
 
+        skipConnectivityBackoff()
+        pump()
+    }
+
+    /// Makes requests that are backing off after a transport failure due now.
+    private func skipConnectivityBackoff() {
         let now = clock.now
         for (id, request) in requests
         where request.state == .pending && request.isWaitingAfterTransportFailure(now: now) {
             requests[id]?.nextAttemptAt = nil
         }
-        pump()
     }
 
     /// Whether the last reported path lets requests be sent. `true` until the first report, so a
@@ -542,6 +590,7 @@ public actor Outbox {
     /// If a store write fails, the stored request still says in flight, so it is sent again after
     /// relaunch. The idempotency key keeps that retry from creating a duplicate on the server.
     private func finish(_ request: QueuedRequest, response: HTTPResponse) async {
+        outcomeCounts.succeeded += 1
         retriedAfterUnauthorized.remove(request.id)
         if handlers[request.kind] == nil {
             try? await store.remove(id: request.id)
@@ -648,11 +697,13 @@ public actor Outbox {
         requests[updated.id] = updated
 
         if updated.state == .deadLettered {
+            outcomeCounts.deadLettered += 1
             broadcaster.yield(.deadLettered(updated, failure))
             if updated.resultDeliveredAt == nil, isStarted {
                 startDelivery(of: updated)
             }
         } else {
+            outcomeCounts.failed += 1
             broadcaster.yield(.failed(updated, failure, retryAt: updated.nextAttemptAt ?? now))
         }
     }
@@ -762,8 +813,35 @@ public actor Outbox {
     /// wait. Tests call it after advancing their clock.
     func settle() async {
         pump()
+        try? await waitUntilIdle()
+    }
+
+    /// Waits until nothing is in flight, being written, or being delivered. Throws
+    /// `CancellationError` as soon as the calling task is cancelled.
+    private func waitUntilIdle() async throws {
         guard !isIdle else { return }
-        await withCheckedContinuation { idleWaiters.append($0) }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                addIdleWaiter(id, continuation)
+            }
+        } onCancel: {
+            Task { await self.cancelIdleWaiter(id) }
+        }
+    }
+
+    private func addIdleWaiter(_ id: UUID, _ continuation: CheckedContinuation<Void, any Error>) {
+        if Task.isCancelled {
+            continuation.resume(throwing: CancellationError())
+        } else if isIdle {
+            continuation.resume()
+        } else {
+            idleWaiters[id] = continuation
+        }
+    }
+
+    private func cancelIdleWaiter(_ id: UUID) {
+        idleWaiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
     }
 
     private var isIdle: Bool {
@@ -772,7 +850,7 @@ public actor Outbox {
 
     private func resumeIdleWaitersIfIdle() {
         guard isIdle, !idleWaiters.isEmpty else { return }
-        let waiters = idleWaiters
+        let waiters = idleWaiters.values
         idleWaiters.removeAll()
         for waiter in waiters {
             waiter.resume()
