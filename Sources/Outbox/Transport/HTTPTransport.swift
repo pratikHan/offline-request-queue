@@ -10,7 +10,7 @@ public protocol HTTPTransport: Sendable {
 }
 
 /// An HTTP response.
-public struct HTTPResponse: Sendable, Hashable {
+public struct HTTPResponse: Codable, Sendable, Hashable {
     /// The HTTP status code.
     public var statusCode: Int
 

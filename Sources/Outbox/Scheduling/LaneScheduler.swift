@@ -58,7 +58,8 @@ enum LaneScheduler {
         maxConcurrent: Int,
         laneFailurePolicy: LaneFailurePolicy
     ) -> Plan {
-        let lanes = Dictionary(grouping: requests, by: LaneKey.init)
+        // Succeeded requests only wait for their result handler; they no longer hold their lane.
+        let lanes = Dictionary(grouping: requests.filter { $0.state != .succeeded }, by: LaneKey.init)
             .mapValues { $0.sorted { $0.sequence < $1.sequence } }
         var running = requests.filter { $0.state == .inFlight }.count
         var plan = Plan(start: [], wakeAt: nil)

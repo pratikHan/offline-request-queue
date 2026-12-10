@@ -95,6 +95,12 @@ public actor Outbox {
     private var refreshTask: Task<Void, any Error>?
     /// Requests already resent once after a `401`. Another `401` for them is a real failure.
     private var retriedAfterUnauthorized: Set<UUID> = []
+    private let broadcaster = EventBroadcaster()
+    private var handlers: [String: ResultHandler] = [:]
+    /// Requests whose result handler is running.
+    private var delivering: Set<UUID> = []
+    /// Set by ``start()``. Results saved by earlier runs are delivered from then on.
+    private var isStarted = false
 
     /// Delay before retrying a request whose state could not be written to disk.
     private static let storeFailureRetryDelay: TimeInterval = 5
@@ -132,12 +138,33 @@ public actor Outbox {
 
     // MARK: - Public API
 
-    /// Loads requests saved by earlier runs and starts sending them.
+    /// Loads requests saved by earlier runs, delivers their saved results, and starts sending.
     ///
-    /// Requests that were in flight when the app last stopped are sent again (FR-9).
+    /// Register result handlers with ``on(_:perform:)`` first: results saved by an earlier run are
+    /// delivered here, and results for kinds with no handler are discarded. Requests that were in
+    /// flight when the app last stopped are sent again (FR-9).
     public func start() async throws {
         try await ensureLoaded()
+        isStarted = true
+        await deliverSavedResults()
         pump()
+    }
+
+    /// Everything that happens in the queue, from now on (FR-21).
+    ///
+    /// Each access returns a new stream, so any number of observers can listen at once. Events
+    /// are buffered until read, so keep iterating or cancel the task that reads the stream.
+    public nonisolated var events: AsyncStream<QueueEvent> {
+        broadcaster.stream()
+    }
+
+    /// Registers the handler for results of requests of `kind`, replacing any earlier one (FR-22).
+    ///
+    /// The handler is called once per request, when it succeeds or is dead-lettered. A success is
+    /// saved to disk until the handler returns, so if the app is killed first, the handler gets
+    /// the result after the next launch's ``start()``. Register handlers before calling ``start()``.
+    public func on(_ kind: String, perform handler: @escaping ResultHandler) {
+        handlers[kind] = handler
     }
 
     /// Saves a request to disk and queues it for sending.
@@ -174,7 +201,7 @@ public actor Outbox {
         var matches: [QueuedRequest] = []
         if let key = dedupe?.key {
             matches = requests.values
-                .filter { $0.dedupeKey == key && $0.state != .inFlight && !unpersisted.contains($0.id) }
+                .filter { $0.dedupeKey == key && $0.isWaiting && !unpersisted.contains($0.id) }
                 .sorted { $0.sequence < $1.sequence }
         }
         if case .keepQueued = dedupe, let existing = matches.first(where: { $0.state == .pending }) {
@@ -221,16 +248,127 @@ public actor Outbox {
         // both (sent in order, so the newer state still wins) rather than neither.
         for old in replaced {
             try? await store.remove(id: old.id)
+            broadcaster.yield(.cancelled(old))
         }
         unpersisted.remove(queued.id)
+        broadcaster.yield(.enqueued(queued))
         pump()
         return queued.id
     }
 
     /// Resumes sending after a pause for authentication, for example once the user signs in again.
     public func resume() {
-        isPausedForAuthentication = false
+        if isPausedForAuthentication {
+            isPausedForAuthentication = false
+            broadcaster.yield(.resumed)
+        }
         pump()
+    }
+
+    // MARK: - Inspecting and managing requests (FR-24)
+
+    /// Every request in the queue, oldest first: waiting, in flight, dead-lettered, and succeeded
+    /// ones whose result handler has not finished.
+    public func queuedRequests() async throws -> [QueuedRequest] {
+        try await ensureLoaded()
+        return requests.values.sorted { $0.sequence < $1.sequence }
+    }
+
+    /// Requests that failed permanently or ran out of retries, oldest first.
+    public func deadLetters() async throws -> [QueuedRequest] {
+        try await queuedRequests().filter { $0.state == .deadLettered }
+    }
+
+    /// The number of requests still to be sent: waiting or in flight.
+    public func pendingCount() async throws -> Int {
+        try await queuedRequests().filter { $0.state == .pending || $0.state == .inFlight }.count
+    }
+
+    /// Sends a request again.
+    ///
+    /// A dead-lettered request goes back into its lane with a fresh attempt budget, which also
+    /// unblocks a lane stopped by it. A waiting request skips the rest of its backoff. Requests in
+    /// flight or already succeeded are left alone.
+    ///
+    /// - Throws: ``OutboxError/notFound(_:)`` if no request has this ID.
+    public func retry(_ id: UUID) async throws {
+        try await ensureLoaded()
+        guard let original = requests[id], !unpersisted.contains(id) else { throw OutboxError.notFound(id) }
+        var retried = original
+        switch original.state {
+        case .inFlight, .succeeded:
+            return
+        case .pending:
+            retried.nextAttemptAt = nil
+        case .deadLettered:
+            retried.state = .pending
+            retried.nextAttemptAt = nil
+            retried.attemptCount = 0
+            retried.resultDeliveredAt = nil
+        }
+        try await store.update(retried)
+        // Apply only if nothing else changed the request while it was being written.
+        guard requests[id] == original else { return }
+        requests[id] = retried
+        pump()
+    }
+
+    /// Removes a waiting or dead-lettered request without sending it.
+    ///
+    /// - Throws: ``OutboxError/notFound(_:)`` if no request has this ID,
+    ///   ``OutboxError/requestInFlight(_:)`` if it is being sent, and
+    ///   ``OutboxError/alreadySucceeded(_:)`` if it has already been accepted by the server.
+    public func cancel(_ id: UUID) async throws {
+        try await ensureLoaded()
+        guard let request = requests[id], !unpersisted.contains(id) else { throw OutboxError.notFound(id) }
+        switch request.state {
+        case .inFlight:
+            throw OutboxError.requestInFlight(id)
+        case .succeeded:
+            throw OutboxError.alreadySucceeded(id)
+        case .pending, .deadLettered:
+            break
+        }
+        requests[id] = nil
+        do {
+            try await store.remove(id: request.id)
+        } catch {
+            requests[id] = request
+            pump()
+            throw error
+        }
+        broadcaster.yield(.cancelled(request))
+        pump()
+    }
+
+    /// Removes every waiting and dead-lettered request, for example when the user signs out.
+    ///
+    /// Requests already in flight finish normally.
+    ///
+    /// - Returns: The number of requests removed.
+    @discardableResult
+    public func purge() async throws -> Int {
+        try await ensureLoaded()
+        let removable = requests.values
+            .filter { $0.isWaiting && !unpersisted.contains($0.id) }
+            .sorted { $0.sequence < $1.sequence }
+        for request in removable {
+            requests[request.id] = nil
+        }
+        for (index, request) in removable.enumerated() {
+            do {
+                try await store.remove(id: request.id)
+            } catch {
+                for unremoved in removable[index...] {
+                    requests[unremoved.id] = unremoved
+                }
+                pump()
+                throw error
+            }
+            broadcaster.yield(.cancelled(request))
+        }
+        pump()
+        return removable.count
     }
 
     private func persistableHeaders(of request: URLRequest) -> [String: String] {
@@ -337,6 +475,7 @@ public actor Outbox {
             started.state = .inFlight
             started.attemptCount += 1
             requests[started.id] = started
+            broadcaster.yield(.started(started))
             Task { await send(started, previous: request) }
         }
         scheduleWake(at: plan.wakeAt)
@@ -381,23 +520,44 @@ public actor Outbox {
         if response.statusCode == 401, await handleUnauthorized(request, sentWithGeneration: generation) {
             return
         }
-        await finish(request, failure: classify(response))
+        if let failure = classify(response) {
+            await finish(request, failure: failure)
+        } else {
+            await finish(request, response: response)
+        }
     }
 
     /// Records the outcome of an attempt, then looks for more work.
     ///
     /// Memory is updated only after the store, so the request counts as in flight until its outcome
     /// is on disk.
-    private func finish(_ request: QueuedRequest, failure: SendFailure?) async {
-        if let failure {
-            await handle(failure, for: request)
-        } else {
-            // If this fails, the request is sent again after relaunch. The idempotency key keeps that
-            // retry from creating a duplicate on the server.
+    private func finish(_ request: QueuedRequest, failure: SendFailure) async {
+        await handle(failure, for: request)
+        pump()
+    }
+
+    /// Records a success. With a handler for the request's kind, the response is saved until the
+    /// handler has run; otherwise the request is removed at once.
+    ///
+    /// If a store write fails, the stored request still says in flight, so it is sent again after
+    /// relaunch. The idempotency key keeps that retry from creating a duplicate on the server.
+    private func finish(_ request: QueuedRequest, response: HTTPResponse) async {
+        retriedAfterUnauthorized.remove(request.id)
+        if handlers[request.kind] == nil {
             try? await store.remove(id: request.id)
             requests[request.id] = nil
-            retriedAfterUnauthorized.remove(request.id)
+        } else {
+            var succeeded = request
+            succeeded.state = .succeeded
+            succeeded.response = response
+            succeeded.nextAttemptAt = nil
+            try? await store.update(succeeded)
+            requests[succeeded.id] = succeeded
+            if isStarted {
+                startDelivery(of: succeeded)
+            }
         }
+        broadcaster.yield(.succeeded(request, response))
         pump()
     }
 
@@ -429,6 +589,7 @@ public actor Outbox {
         }
         try? await store.update(retry)
         requests[retry.id] = retry
+        broadcaster.yield(.failed(retry, .http(statusCode: 401, retryAfter: nil), retryAt: clock.now))
         pump()
         return true
     }
@@ -449,7 +610,10 @@ public actor Outbox {
     ///
     /// The request gets a fresh `401` allowance, since the app will supply new credentials.
     private func pauseForAuthentication(restoring request: QueuedRequest) async {
-        isPausedForAuthentication = true
+        if !isPausedForAuthentication {
+            isPausedForAuthentication = true
+            broadcaster.yield(.pausedForAuthentication)
+        }
         retriedAfterUnauthorized.remove(request.id)
         var pending = request
         pending.state = .pending
@@ -469,6 +633,9 @@ public actor Outbox {
         case .deadLetter:
             updated.state = .deadLettered
             updated.nextAttemptAt = nil
+            if handlers[request.kind] == nil {
+                updated.resultDeliveredAt = now
+            }
         }
         // The server asked for a pause, so hold every request to it, not only this one.
         if case .http(_, let retryAfter?) = failure {
@@ -479,6 +646,64 @@ public actor Outbox {
         // If this fails, the stored request still says in flight, so it is retried after relaunch.
         try? await store.update(updated)
         requests[updated.id] = updated
+
+        if updated.state == .deadLettered {
+            broadcaster.yield(.deadLettered(updated, failure))
+            if updated.resultDeliveredAt == nil, isStarted {
+                startDelivery(of: updated)
+            }
+        } else {
+            broadcaster.yield(.failed(updated, failure, retryAt: updated.nextAttemptAt ?? now))
+        }
+    }
+
+    // MARK: - Delivering results
+
+    /// Delivers results saved by an earlier run, or discards those no handler wants.
+    private func deliverSavedResults() async {
+        let saved = requests.values
+            .filter { $0.hasUndeliveredResult && !delivering.contains($0.id) }
+            .sorted { $0.sequence < $1.sequence }
+        for request in saved {
+            if handlers[request.kind] == nil {
+                await markResultDelivered(request.id)
+            } else {
+                startDelivery(of: request)
+            }
+        }
+    }
+
+    private func startDelivery(of request: QueuedRequest) {
+        delivering.insert(request.id)
+        Task { await deliver(request) }
+    }
+
+    private func deliver(_ request: QueuedRequest) async {
+        if let handler = handlers[request.kind], let result = RequestResult(request) {
+            await handler(result)
+        }
+        await markResultDelivered(request.id)
+        delivering.remove(request.id)
+        pump()
+    }
+
+    /// Forgets a delivered success, or notes that a dead letter's result was delivered. Does
+    /// nothing if the request was retried or cancelled meanwhile.
+    private func markResultDelivered(_ id: UUID) async {
+        guard var request = requests[id] else { return }
+        switch request.state {
+        case .succeeded:
+            try? await store.remove(id: id)
+            requests[id] = nil
+        case .deadLettered where request.resultDeliveredAt == nil:
+            request.resultDeliveredAt = clock.now
+            try? await store.update(request)
+            if requests[id]?.state == .deadLettered {
+                requests[id] = request
+            }
+        default:
+            break
+        }
     }
 
     private func classify(_ response: HTTPResponse) -> SendFailure? {
@@ -541,13 +766,8 @@ public actor Outbox {
         await withCheckedContinuation { idleWaiters.append($0) }
     }
 
-    /// A snapshot of every request the queue holds, ordered by sequence.
-    func snapshot() -> [QueuedRequest] {
-        requests.values.sorted { $0.sequence < $1.sequence }
-    }
-
     private var isIdle: Bool {
-        unpersisted.isEmpty && !requests.values.contains { $0.state == .inFlight }
+        unpersisted.isEmpty && delivering.isEmpty && !requests.values.contains { $0.state == .inFlight }
     }
 
     private func resumeIdleWaitersIfIdle() {
@@ -561,6 +781,16 @@ public actor Outbox {
 }
 
 extension QueuedRequest {
+    /// Waiting to be sent or dead-lettered: not in flight and not finished.
+    fileprivate var isWaiting: Bool {
+        state == .pending || state == .deadLettered
+    }
+
+    /// Whether a result handler still has to hear about this request.
+    fileprivate var hasUndeliveredResult: Bool {
+        state == .succeeded || (state == .deadLettered && resultDeliveredAt == nil)
+    }
+
     /// Whether the request is backing off after a failure that a better connection could fix.
     fileprivate func isWaitingAfterTransportFailure(now: Date) -> Bool {
         guard case .transport? = lastFailure, let nextAttemptAt else { return false }
@@ -574,4 +804,10 @@ public enum OutboxError: Error, Sendable, Hashable {
     case missingURL
     /// The request uses `httpBodyStream`, which cannot be saved. Use `httpBody` instead.
     case bodyStreamNotSupported
+    /// No request with this ID is in the queue.
+    case notFound(UUID)
+    /// The request is being sent and cannot be cancelled.
+    case requestInFlight(UUID)
+    /// The server already accepted the request.
+    case alreadySucceeded(UUID)
 }

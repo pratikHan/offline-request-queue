@@ -226,7 +226,7 @@ import Testing
             try await outbox.enqueue(try like(false), kind: "like", dedupe: .replaceQueued("like-1"))
         }
 
-        #expect(await outbox.snapshot().map(\.id) == [original])
+        #expect(try await outbox.queuedRequests().map(\.id) == [original])
         #expect(try await store.loadAll().map(\.id) == [original])
     }
 }

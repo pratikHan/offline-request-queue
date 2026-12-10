@@ -14,6 +14,9 @@ public struct QueuedRequest: Codable, Sendable, Identifiable, Hashable {
         case inFlight
         /// Failed permanently or ran out of retries. Kept until the app retries or cancels it.
         case deadLettered
+        /// Sent successfully. Kept only until the result handler for its kind has run, so the
+        /// result survives a crash in between.
+        case succeeded
     }
 
     /// Unique identifier, also used to name the request's files.
@@ -62,6 +65,12 @@ public struct QueuedRequest: Codable, Sendable, Identifiable, Hashable {
     /// Why the most recent attempt failed, or `nil` if no attempt has failed.
     public var lastFailure: SendFailure?
 
+    /// The server's response, kept while a ``State/succeeded`` request waits for its result handler.
+    public var response: HTTPResponse?
+
+    /// When the result handler was told this request was dead-lettered, or `nil` if it has not been.
+    public var resultDeliveredAt: Date?
+
     /// Creates a queued request.
     public init(
         id: UUID = UUID(),
@@ -78,7 +87,9 @@ public struct QueuedRequest: Codable, Sendable, Identifiable, Hashable {
         state: State = .pending,
         attemptCount: Int = 0,
         nextAttemptAt: Date? = nil,
-        lastFailure: SendFailure? = nil
+        lastFailure: SendFailure? = nil,
+        response: HTTPResponse? = nil,
+        resultDeliveredAt: Date? = nil
     ) {
         self.id = id
         self.idempotencyKey = idempotencyKey
@@ -95,5 +106,7 @@ public struct QueuedRequest: Codable, Sendable, Identifiable, Hashable {
         self.attemptCount = attemptCount
         self.nextAttemptAt = nextAttemptAt
         self.lastFailure = lastFailure
+        self.response = response
+        self.resultDeliveredAt = resultDeliveredAt
     }
 }

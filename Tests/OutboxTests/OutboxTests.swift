@@ -84,7 +84,7 @@ func respond(_ statusCode: Int, headers: [String: String] = [:]) -> HTTPResponse
         #expect(sent.request.value(forHTTPHeaderField: "Content-Type") == "application/json")
         #expect(sent.body == .data(Data(#"{"text":"hi"}"#.utf8)))
         #expect(try await harness.stored().isEmpty)
-        #expect(await harness.outbox.snapshot().isEmpty)
+        #expect(try await harness.outbox.queuedRequests().isEmpty)
     }
 
     @Test func enqueueStoresTheRequestBeforeReturning() async throws {
@@ -320,6 +320,6 @@ func respond(_ statusCode: Int, headers: [String: String] = [:]) -> HTTPResponse
             store: store, transport: MockTransport(gate: Gate()), networkMonitor: nil, clock: TestClock())
         try await outbox.enqueue(try post("/2"), kind: "edit", lane: "a")
 
-        #expect(await outbox.snapshot().map(\.sequence) == [41, 42])
+        #expect(try await outbox.queuedRequests().map(\.sequence) == [41, 42])
     }
 }
