@@ -50,6 +50,14 @@ import Testing
         #expect(plan(requests).start.map(\.sequence) == [1, 2, 3])
     }
 
+    @Test func requestsSharingADedupeKeyWithoutALaneAreOrdered() {
+        var requests = [request(1, lane: nil), request(2, lane: nil), request(3, lane: nil), request(4, lane: "a")]
+        requests[0].dedupeKey = "like-1"
+        requests[1].dedupeKey = "like-1"
+        requests[3].dedupeKey = "like-1"
+        #expect(plan(requests).start.map(\.sequence) == [1, 3, 4])
+    }
+
     @Test func respectsTheConcurrencyLimitOldestFirst() {
         let requests = (1...5).map { request(UInt64($0), lane: nil) } + [request(6, lane: nil, state: .inFlight)]
         #expect(plan(requests, maxConcurrent: 3).start.map(\.sequence) == [1, 2])

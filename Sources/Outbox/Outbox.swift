@@ -2,7 +2,7 @@ import Foundation
 
 /// A durable queue of HTTP requests that are sent, in order per lane, once they can be.
 ///
-/// Requests are written to disk before ``enqueue(_:kind:lane:metadata:)`` returns, so they survive
+/// Requests are written to disk before ``enqueue(_:kind:lane:dedupe:metadata:)`` returns, so they survive
 /// the app being killed. Failed sends are retried according to the ``Configuration/retryPolicy``;
 /// permanent failures are dead-lettered.
 public actor Outbox {
@@ -20,17 +20,22 @@ public actor Outbox {
         /// Which kinds of network requests may be sent over.
         public var networkPolicy: NetworkPolicy
 
+        /// Header that carries each request's idempotency key, or `nil` to not send one (FR-6).
+        public var idempotencyHeaderName: String?
+
         /// Creates a configuration.
         public init(
             retryPolicy: any RetryPolicy = .exponential(),
             maxConcurrentRequests: Int = 4,
             laneFailurePolicy: LaneFailurePolicy = .stopLane,
-            networkPolicy: NetworkPolicy = NetworkPolicy()
+            networkPolicy: NetworkPolicy = NetworkPolicy(),
+            idempotencyHeaderName: String? = "Idempotency-Key"
         ) {
             self.retryPolicy = retryPolicy
             self.maxConcurrentRequests = maxConcurrentRequests
             self.laneFailurePolicy = laneFailurePolicy
             self.networkPolicy = networkPolicy
+            self.idempotencyHeaderName = idempotencyHeaderName
         }
     }
 
@@ -107,29 +112,55 @@ public actor Outbox {
     ///
     /// Returns once the request is durably stored. Sending happens in the background.
     ///
+    /// Every attempt carries the same idempotency key in the
+    /// ``Configuration/idempotencyHeaderName`` header, including retries after a relaunch. If
+    /// `request` already sets that header, its value is used as the key.
+    ///
     /// - Parameters:
     ///   - request: The request to send. Its URL, method, headers and `httpBody` are saved.
     ///   - kind: Category used to route the result to a handler, for example `"createComment"`.
     ///   - lane: Requests with the same lane are sent one at a time, in order. Pass `nil` for a
     ///     request that does not need ordering.
+    ///   - dedupe: How to treat queued requests with the same dedupe key. See ``Dedupe``.
     ///   - metadata: Values used to match the result back to app state.
-    /// - Returns: The queued request's ID.
+    /// - Returns: The queued request's ID. With ``Dedupe/keepQueued(_:)``, this is the existing
+    ///   request's ID when the new one was discarded.
     @discardableResult
     public func enqueue(
         _ request: URLRequest,
         kind: String,
         lane: String? = nil,
+        dedupe: Dedupe? = nil,
         metadata: [String: String] = [:]
     ) async throws -> UUID {
         guard let url = request.url else { throw OutboxError.missingURL }
         guard request.httpBodyStream == nil else { throw OutboxError.bodyStreamNotSupported }
         try await ensureLoaded()
 
+        // Waiting requests with the same dedupe key. In-flight requests and requests still being
+        // written are left alone; the new request queues behind them.
+        var matches: [QueuedRequest] = []
+        if let key = dedupe?.key {
+            matches = requests.values
+                .filter { $0.dedupeKey == key && $0.state != .inFlight && !unpersisted.contains($0.id) }
+                .sorted { $0.sequence < $1.sequence }
+        }
+        if case .keepQueued = dedupe, let existing = matches.first(where: { $0.state == .pending }) {
+            return existing.id
+        }
+        var replaced: [QueuedRequest] = []
+        if case .replaceQueued = dedupe {
+            replaced = matches
+        }
+
+        let callerKey = configuration.idempotencyHeaderName.flatMap { request.value(forHTTPHeaderField: $0) }
         let queued = QueuedRequest(
+            idempotencyKey: callerKey ?? UUID().uuidString,
             sequence: nextSequence,
             enqueuedAt: clock.now,
             kind: kind,
             lane: lane,
+            dedupeKey: dedupe?.key,
             metadata: metadata,
             method: request.httpMethod ?? "GET",
             url: url,
@@ -138,14 +169,26 @@ public actor Outbox {
         nextSequence += 1
         requests[queued.id] = queued
         unpersisted.insert(queued.id)
+        // Drop replaced requests from memory now so they cannot start sending meanwhile.
+        for old in replaced {
+            requests[old.id] = nil
+        }
 
         do {
             try await store.insert(queued, body: request.httpBody)
         } catch {
             requests[queued.id] = nil
             unpersisted.remove(queued.id)
+            for old in replaced {
+                requests[old.id] = old
+            }
             pump()
             throw error
+        }
+        // Remove replaced requests only after the new one is stored, so a crash in between leaves
+        // both (sent in order, so the newer state still wins) rather than neither.
+        for old in replaced {
+            try? await store.remove(id: old.id)
         }
         unpersisted.remove(queued.id)
         pump()
@@ -330,6 +373,9 @@ public actor Outbox {
         var urlRequest = URLRequest(url: request.url)
         urlRequest.httpMethod = request.method
         urlRequest.allHTTPHeaderFields = request.headers
+        if let header = configuration.idempotencyHeaderName {
+            urlRequest.setValue(request.idempotencyKey, forHTTPHeaderField: header)
+        }
         configuration.networkPolicy.apply(to: &urlRequest)
         return urlRequest
     }

@@ -14,7 +14,9 @@ public enum LaneFailurePolicy: Sendable, Hashable {
 ///
 /// Rules:
 /// - Requests with the same lane are sent one at a time, in `sequence` order (FR-17).
-/// - A request with no lane gets a lane of its own.
+/// - A request with no lane but a dedupe key shares a lane with requests that have the same key,
+///   so successive states of the same thing arrive in order.
+/// - Any other request with no lane gets a lane of its own.
 /// - Lanes run in parallel, up to `maxConcurrent` requests in total, oldest work first.
 /// - A lane's head waits until its `nextAttemptAt`, and the rest of the lane waits behind it.
 /// - A lane's head also waits while its host is paused by a `Retry-After`.
@@ -28,10 +30,17 @@ enum LaneScheduler {
 
     enum LaneKey: Hashable {
         case named(String)
+        case dedupe(String)
         case solo(UUID)
 
         init(_ request: QueuedRequest) {
-            self = request.lane.map(LaneKey.named) ?? .solo(request.id)
+            if let lane = request.lane {
+                self = .named(lane)
+            } else if let dedupeKey = request.dedupeKey {
+                self = .dedupe(dedupeKey)
+            } else {
+                self = .solo(request.id)
+            }
         }
     }
 
