@@ -111,8 +111,13 @@ public actor Outbox {
     ///
     /// Call ``start()`` at launch to resume requests left over from previous runs.
     ///
-    /// - Parameter networkMonitor: Reports connectivity changes. Pass `nil` to ignore connectivity
-    ///   and rely on the retry policy alone.
+    /// - Parameters:
+    ///   - store: Where requests are saved.
+    ///   - transport: Sends requests over the network.
+    ///   - configuration: Retry, ordering, network, and authentication settings.
+    ///   - networkMonitor: Reports connectivity changes. Pass `nil` to ignore connectivity and rely
+    ///     on the retry policy alone.
+    ///   - clock: The time source for backoff and expiry.
     public init(
         store: any QueueStore,
         transport: any HTTPTransport = URLSessionTransport(),
