@@ -70,3 +70,33 @@ func waitUntil(_ condition: @Sendable () async -> Bool) async -> Bool {
     }
     return false
 }
+
+/// A network monitor whose paths are set by the test.
+final class FakeNetworkMonitor: NetworkMonitor, @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuations: [AsyncStream<NetworkPath>.Continuation] = []
+
+    func paths() -> AsyncStream<NetworkPath> {
+        AsyncStream { continuation in
+            lock.lock()
+            continuations.append(continuation)
+            lock.unlock()
+        }
+    }
+
+    func report(_ path: NetworkPath) {
+        lock.lock()
+        let current = continuations
+        lock.unlock()
+        for continuation in current {
+            continuation.yield(path)
+        }
+    }
+}
+
+extension NetworkPath {
+    static let offline = NetworkPath(isSatisfied: false)
+    static let wifi = NetworkPath(isSatisfied: true)
+    static let cellular = NetworkPath(isSatisfied: true, usesCellular: true, isExpensive: true)
+    static let lowDataWifi = NetworkPath(isSatisfied: true, isConstrained: true)
+}

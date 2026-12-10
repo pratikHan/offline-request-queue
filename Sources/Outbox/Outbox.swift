@@ -17,15 +17,20 @@ public actor Outbox {
         /// What happens to a lane when its first request is dead-lettered.
         public var laneFailurePolicy: LaneFailurePolicy
 
+        /// Which kinds of network requests may be sent over.
+        public var networkPolicy: NetworkPolicy
+
         /// Creates a configuration.
         public init(
             retryPolicy: any RetryPolicy = .exponential(),
             maxConcurrentRequests: Int = 4,
-            laneFailurePolicy: LaneFailurePolicy = .stopLane
+            laneFailurePolicy: LaneFailurePolicy = .stopLane,
+            networkPolicy: NetworkPolicy = NetworkPolicy()
         ) {
             self.retryPolicy = retryPolicy
             self.maxConcurrentRequests = maxConcurrentRequests
             self.laneFailurePolicy = laneFailurePolicy
+            self.networkPolicy = networkPolicy
         }
     }
 
@@ -35,6 +40,7 @@ public actor Outbox {
     private let store: any QueueStore
     private let transport: any HTTPTransport
     private let clock: any OutboxClock
+    private let networkMonitor: (any NetworkMonitor)?
 
     /// Every stored request that has not succeeded or been removed, by ID.
     private var requests: [UUID: QueuedRequest] = [:]
@@ -47,6 +53,11 @@ public actor Outbox {
     private var wakeTask: Task<Void, Never>?
     private var wakeAt: Date?
     private var idleWaiters: [CheckedContinuation<Void, Never>] = []
+    /// The latest path from the network monitor, or `nil` before the first report.
+    private(set) var networkPath: NetworkPath?
+    private var monitorTask: Task<Void, Never>?
+    /// Hosts that answered with `Retry-After`, and when each may be contacted again.
+    private var pausedHosts: [String: Date] = [:]
 
     /// Delay before retrying a request whose state could not be written to disk.
     private static let storeFailureRetryDelay: TimeInterval = 5
@@ -54,16 +65,26 @@ public actor Outbox {
     /// Creates a queue backed by `store`.
     ///
     /// Call ``start()`` at launch to resume requests left over from previous runs.
+    ///
+    /// - Parameter networkMonitor: Reports connectivity changes. Pass `nil` to ignore connectivity
+    ///   and rely on the retry policy alone.
     public init(
         store: any QueueStore,
         transport: any HTTPTransport = URLSessionTransport(),
         configuration: Configuration = Configuration(),
+        networkMonitor: (any NetworkMonitor)? = SystemNetworkMonitor(),
         clock: any OutboxClock = SystemClock()
     ) {
         self.store = store
         self.transport = transport
         self.configuration = configuration
+        self.networkMonitor = networkMonitor
         self.clock = clock
+    }
+
+    deinit {
+        monitorTask?.cancel()
+        wakeTask?.cancel()
     }
 
     /// Creates a queue stored in ``FileQueueStore/defaultDirectory(named:)``.
@@ -161,17 +182,67 @@ public actor Outbox {
         requests.merge(loaded) { current, _ in current }
         nextSequence = max(nextSequence, (loaded.values.map(\.sequence).max() ?? 0) + 1)
         isLoaded = true
+        startMonitoringNetwork()
+    }
+
+    // MARK: - Network
+
+    private func startMonitoringNetwork() {
+        guard let networkMonitor, monitorTask == nil else { return }
+        let paths = networkMonitor.paths()
+        // Weak, so a running monitor does not keep a discarded queue alive.
+        monitorTask = Task { [weak self] in
+            for await path in paths {
+                await self?.networkPathChanged(path)
+            }
+        }
+    }
+
+    /// Applies a network change.
+    ///
+    /// A usable path only means the network might work, so it never forces a send; real failures
+    /// still go through the retry policy. But a new usable path is a good moment to retry requests
+    /// that failed for connectivity reasons, so their backoff is skipped (FR-10). Requests backing
+    /// off because of the server, such as after a `503`, keep waiting.
+    func networkPathChanged(_ path: NetworkPath) {
+        let previous = networkPath
+        networkPath = path
+        guard path != previous, configuration.networkPolicy.allows(path) else { return }
+
+        let now = clock.now
+        for (id, request) in requests
+        where request.state == .pending && request.isWaitingAfterTransportFailure(now: now) {
+            requests[id]?.nextAttemptAt = nil
+        }
+        pump()
+    }
+
+    /// Whether the last reported path lets requests be sent. `true` until the first report, so a
+    /// slow monitor never holds the queue.
+    private var isNetworkUsable: Bool {
+        networkPath.map(configuration.networkPolicy.allows) ?? true
     }
 
     // MARK: - Sending
 
     /// Starts every request that may be sent now and schedules a wake-up for the next one due.
+    ///
+    /// While the network is unusable nothing starts; ``networkPathChanged(_:)`` pumps again when it
+    /// returns. Retries that come due meanwhile simply wait for it.
     private func pump() {
         guard isLoaded else { return }
+        guard isNetworkUsable else {
+            scheduleWake(at: nil)
+            resumeIdleWaitersIfIdle()
+            return
+        }
+        let now = clock.now
+        pausedHosts = pausedHosts.filter { $0.value > now }
         let plan = LaneScheduler.plan(
             requests: requests.values,
             blocked: unpersisted,
-            now: clock.now,
+            pausedHosts: pausedHosts,
+            now: now,
             maxConcurrent: configuration.maxConcurrentRequests,
             laneFailurePolicy: configuration.laneFailurePolicy
         )
@@ -233,6 +304,12 @@ public actor Outbox {
             updated.state = .deadLettered
             updated.nextAttemptAt = nil
         }
+        // The server asked for a pause, so hold every request to it, not only this one.
+        if case .http(_, let retryAfter?) = failure {
+            let host = LaneScheduler.hostKey(for: request.url)
+            let end = now.addingTimeInterval(retryAfter)
+            pausedHosts[host] = max(pausedHosts[host] ?? end, end)
+        }
         // If this fails, the stored request still says in flight, so it is retried after relaunch.
         try? await store.update(updated)
         requests[updated.id] = updated
@@ -253,6 +330,7 @@ public actor Outbox {
         var urlRequest = URLRequest(url: request.url)
         urlRequest.httpMethod = request.method
         urlRequest.allHTTPHeaderFields = request.headers
+        configuration.networkPolicy.apply(to: &urlRequest)
         return urlRequest
     }
 
@@ -310,6 +388,14 @@ public actor Outbox {
         for waiter in waiters {
             waiter.resume()
         }
+    }
+}
+
+extension QueuedRequest {
+    /// Whether the request is backing off after a failure that a better connection could fix.
+    fileprivate func isWaitingAfterTransportFailure(now: Date) -> Bool {
+        guard case .transport? = lastFailure, let nextAttemptAt else { return false }
+        return nextAttemptAt > now
     }
 }
 

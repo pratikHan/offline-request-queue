@@ -15,11 +15,24 @@ struct Harness {
     init(
         transport: MockTransport = MockTransport(),
         inlineBodyLimit: Int = 64 * 1024,
-        configuration: Outbox.Configuration = Outbox.Configuration(retryPolicy: Harness.policy())
+        configuration: Outbox.Configuration = Outbox.Configuration(retryPolicy: Harness.policy()),
+        networkMonitor: (any NetworkMonitor)? = nil
     ) throws {
         store = try FileQueueStore(directory: temp.url, inlineBodyLimit: inlineBodyLimit)
         self.transport = transport
-        outbox = Outbox(store: store, transport: transport, configuration: configuration, clock: clock)
+        outbox = Outbox(
+            store: store,
+            transport: transport,
+            configuration: configuration,
+            networkMonitor: networkMonitor,
+            clock: clock
+        )
+    }
+
+    /// Reports a network change to the queue directly, then waits for it to act on it.
+    func network(_ path: NetworkPath) async {
+        await outbox.networkPathChanged(path)
+        await outbox.settle()
     }
 
     /// Backoff without randomness: each delay is the top of its jitter range.
@@ -287,7 +300,7 @@ func respond(_ statusCode: Int, headers: [String: String] = [:]) -> HTTPResponse
         try await store.insert(interrupted, body: Data("body".utf8))
 
         let transport = MockTransport()
-        let outbox = Outbox(store: store, transport: transport, clock: TestClock())
+        let outbox = Outbox(store: store, transport: transport, networkMonitor: nil, clock: TestClock())
         try await outbox.start()
         await outbox.settle()
 
@@ -303,7 +316,8 @@ func respond(_ statusCode: Int, headers: [String: String] = [:]) -> HTTPResponse
         let saved = QueuedRequest(sequence: 41, kind: "edit", lane: "a", method: "POST", url: url, state: .deadLettered)
         try await store.insert(saved, body: nil)
 
-        let outbox = Outbox(store: store, transport: MockTransport(gate: Gate()), clock: TestClock())
+        let outbox = Outbox(
+            store: store, transport: MockTransport(gate: Gate()), networkMonitor: nil, clock: TestClock())
         try await outbox.enqueue(try post("/2"), kind: "edit", lane: "a")
 
         #expect(await outbox.snapshot().map(\.sequence) == [41, 42])

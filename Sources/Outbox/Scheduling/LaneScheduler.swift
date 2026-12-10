@@ -17,6 +17,7 @@ public enum LaneFailurePolicy: Sendable, Hashable {
 /// - A request with no lane gets a lane of its own.
 /// - Lanes run in parallel, up to `maxConcurrent` requests in total, oldest work first.
 /// - A lane's head waits until its `nextAttemptAt`, and the rest of the lane waits behind it.
+/// - A lane's head also waits while its host is paused by a `Retry-After`.
 enum LaneScheduler {
     struct Plan: Equatable {
         /// Requests to start now.
@@ -38,9 +39,12 @@ enum LaneScheduler {
     ///   - requests: Every request the queue holds, in any order.
     ///   - blocked: Requests that are not ready to send yet (still being written to disk). They
     ///     hold their lane like a request in flight.
+    ///   - pausedHosts: Hosts that asked the client to wait, keyed by ``hostKey(for:)``, with the
+    ///     time each pause ends.
     static func plan(
         requests: some Collection<QueuedRequest>,
         blocked: Set<UUID>,
+        pausedHosts: [String: Date] = [:],
         now: Date,
         maxConcurrent: Int,
         laneFailurePolicy: LaneFailurePolicy
@@ -55,7 +59,8 @@ enum LaneScheduler {
             .sorted { $0.sequence < $1.sequence }
 
         for head in heads where head.state == .pending && !blocked.contains(head.id) {
-            if let due = head.nextAttemptAt, due > now {
+            let pauseEnd = pausedHosts[hostKey(for: head.url)]
+            if let due = [head.nextAttemptAt, pauseEnd].compactMap({ $0 }).max(), due > now {
                 plan.wakeAt = min(plan.wakeAt ?? due, due)
                 continue
             }
@@ -64,6 +69,11 @@ enum LaneScheduler {
             running += 1
         }
         return plan
+    }
+
+    /// Groups URLs by server for host-wide pauses.
+    static func hostKey(for url: URL) -> String {
+        (url.host ?? "").lowercased()
     }
 
     /// The request that decides what the lane does next, or `nil` if the lane is stopped.
