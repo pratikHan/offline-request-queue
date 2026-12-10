@@ -6,9 +6,10 @@ on:
   pull_request:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # Every commit on main gets a full run; superseded pull request runs are cancelled.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Pull requests share a group per branch, so a new push cancels the outdated run. Pushes to main
+  # get a group per commit, so every commit on main gets a full run.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
 
 jobs:
   lint:
