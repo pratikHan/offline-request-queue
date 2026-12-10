@@ -12,6 +12,8 @@ public struct QueuedRequest: Codable, Sendable, Identifiable, Hashable {
         case pending
         /// Handed to the transport. Found in this state at launch, it means the app died mid-request.
         case inFlight
+        /// Failed permanently or ran out of retries. Kept until the app retries or cancels it.
+        case deadLettered
     }
 
     /// Unique identifier, also used to name the request's files.
@@ -57,6 +59,9 @@ public struct QueuedRequest: Codable, Sendable, Identifiable, Hashable {
     /// Earliest time the next attempt may start, or `nil` to send as soon as possible.
     public var nextAttemptAt: Date?
 
+    /// Why the most recent attempt failed, or `nil` if no attempt has failed.
+    public var lastFailure: SendFailure?
+
     /// Creates a queued request.
     public init(
         id: UUID = UUID(),
@@ -72,7 +77,8 @@ public struct QueuedRequest: Codable, Sendable, Identifiable, Hashable {
         headers: [String: String] = [:],
         state: State = .pending,
         attemptCount: Int = 0,
-        nextAttemptAt: Date? = nil
+        nextAttemptAt: Date? = nil,
+        lastFailure: SendFailure? = nil
     ) {
         self.id = id
         self.idempotencyKey = idempotencyKey
@@ -88,5 +94,6 @@ public struct QueuedRequest: Codable, Sendable, Identifiable, Hashable {
         self.state = state
         self.attemptCount = attemptCount
         self.nextAttemptAt = nextAttemptAt
+        self.lastFailure = lastFailure
     }
 }

@@ -1,0 +1,322 @@
+import Foundation
+
+/// A durable queue of HTTP requests that are sent, in order per lane, once they can be.
+///
+/// Requests are written to disk before ``enqueue(_:kind:lane:metadata:)`` returns, so they survive
+/// the app being killed. Failed sends are retried according to the ``Configuration/retryPolicy``;
+/// permanent failures are dead-lettered.
+public actor Outbox {
+    /// Settings for an ``Outbox``.
+    public struct Configuration: Sendable {
+        /// Decides whether and when failed requests are retried.
+        public var retryPolicy: any RetryPolicy
+
+        /// Most requests sent at the same time, across all lanes.
+        public var maxConcurrentRequests: Int
+
+        /// What happens to a lane when its first request is dead-lettered.
+        public var laneFailurePolicy: LaneFailurePolicy
+
+        /// Creates a configuration.
+        public init(
+            retryPolicy: any RetryPolicy = .exponential(),
+            maxConcurrentRequests: Int = 4,
+            laneFailurePolicy: LaneFailurePolicy = .stopLane
+        ) {
+            self.retryPolicy = retryPolicy
+            self.maxConcurrentRequests = maxConcurrentRequests
+            self.laneFailurePolicy = laneFailurePolicy
+        }
+    }
+
+    /// The configuration the queue was created with.
+    public nonisolated let configuration: Configuration
+
+    private let store: any QueueStore
+    private let transport: any HTTPTransport
+    private let clock: any OutboxClock
+
+    /// Every stored request that has not succeeded or been removed, by ID.
+    private var requests: [UUID: QueuedRequest] = [:]
+    /// Requests added to `requests` whose store insert has not finished. They hold their lane so
+    /// a later request in the same lane cannot overtake them.
+    private var unpersisted: Set<UUID> = []
+    private var nextSequence: UInt64 = 1
+    private var loadTask: Task<Void, any Error>?
+    private var isLoaded = false
+    private var wakeTask: Task<Void, Never>?
+    private var wakeAt: Date?
+    private var idleWaiters: [CheckedContinuation<Void, Never>] = []
+
+    /// Delay before retrying a request whose state could not be written to disk.
+    private static let storeFailureRetryDelay: TimeInterval = 5
+
+    /// Creates a queue backed by `store`.
+    ///
+    /// Call ``start()`` at launch to resume requests left over from previous runs.
+    public init(
+        store: any QueueStore,
+        transport: any HTTPTransport = URLSessionTransport(),
+        configuration: Configuration = Configuration(),
+        clock: any OutboxClock = SystemClock()
+    ) {
+        self.store = store
+        self.transport = transport
+        self.configuration = configuration
+        self.clock = clock
+    }
+
+    /// Creates a queue stored in ``FileQueueStore/defaultDirectory(named:)``.
+    public init(named name: String = "default", configuration: Configuration = Configuration()) throws {
+        let store = try FileQueueStore(directory: FileQueueStore.defaultDirectory(named: name))
+        self.init(store: store, configuration: configuration)
+    }
+
+    // MARK: - Public API
+
+    /// Loads requests saved by earlier runs and starts sending them.
+    ///
+    /// Requests that were in flight when the app last stopped are sent again (FR-9).
+    public func start() async throws {
+        try await ensureLoaded()
+        pump()
+    }
+
+    /// Saves a request to disk and queues it for sending.
+    ///
+    /// Returns once the request is durably stored. Sending happens in the background.
+    ///
+    /// - Parameters:
+    ///   - request: The request to send. Its URL, method, headers and `httpBody` are saved.
+    ///   - kind: Category used to route the result to a handler, for example `"createComment"`.
+    ///   - lane: Requests with the same lane are sent one at a time, in order. Pass `nil` for a
+    ///     request that does not need ordering.
+    ///   - metadata: Values used to match the result back to app state.
+    /// - Returns: The queued request's ID.
+    @discardableResult
+    public func enqueue(
+        _ request: URLRequest,
+        kind: String,
+        lane: String? = nil,
+        metadata: [String: String] = [:]
+    ) async throws -> UUID {
+        guard let url = request.url else { throw OutboxError.missingURL }
+        guard request.httpBodyStream == nil else { throw OutboxError.bodyStreamNotSupported }
+        try await ensureLoaded()
+
+        let queued = QueuedRequest(
+            sequence: nextSequence,
+            enqueuedAt: clock.now,
+            kind: kind,
+            lane: lane,
+            metadata: metadata,
+            method: request.httpMethod ?? "GET",
+            url: url,
+            headers: request.allHTTPHeaderFields ?? [:]
+        )
+        nextSequence += 1
+        requests[queued.id] = queued
+        unpersisted.insert(queued.id)
+
+        do {
+            try await store.insert(queued, body: request.httpBody)
+        } catch {
+            requests[queued.id] = nil
+            unpersisted.remove(queued.id)
+            pump()
+            throw error
+        }
+        unpersisted.remove(queued.id)
+        pump()
+        return queued.id
+    }
+
+    // MARK: - Loading
+
+    private func ensureLoaded() async throws {
+        if isLoaded { return }
+        if let loadTask { return try await loadTask.value }
+
+        let task = Task { try await load() }
+        loadTask = task
+        do {
+            try await task.value
+        } catch {
+            loadTask = nil  // Allow another attempt, for example after the device is unlocked.
+            throw error
+        }
+    }
+
+    private func load() async throws {
+        var loaded: [UUID: QueuedRequest] = [:]
+        for var request in try await store.loadAll() {
+            if request.state == .inFlight {
+                request.state = .pending
+                try await store.update(request)
+            }
+            loaded[request.id] = request
+        }
+        // Merge rather than replace: nothing can be enqueued before loading finishes, but keep any
+        // request already present to be safe.
+        requests.merge(loaded) { current, _ in current }
+        nextSequence = max(nextSequence, (loaded.values.map(\.sequence).max() ?? 0) + 1)
+        isLoaded = true
+    }
+
+    // MARK: - Sending
+
+    /// Starts every request that may be sent now and schedules a wake-up for the next one due.
+    private func pump() {
+        guard isLoaded else { return }
+        let plan = LaneScheduler.plan(
+            requests: requests.values,
+            blocked: unpersisted,
+            now: clock.now,
+            maxConcurrent: configuration.maxConcurrentRequests,
+            laneFailurePolicy: configuration.laneFailurePolicy
+        )
+        for request in plan.start {
+            var started = request
+            started.state = .inFlight
+            started.attemptCount += 1
+            requests[started.id] = started
+            Task { await send(started, previous: request) }
+        }
+        scheduleWake(at: plan.wakeAt)
+        resumeIdleWaitersIfIdle()
+    }
+
+    private func send(_ request: QueuedRequest, previous: QueuedRequest) async {
+        let body: RequestBody
+        do {
+            // Persist the in-flight state first, so a crash during the send is detected at launch.
+            try await store.update(request)
+            body = try await store.body(for: request.id)
+        } catch {
+            var retry = previous
+            retry.nextAttemptAt = clock.now.addingTimeInterval(Self.storeFailureRetryDelay)
+            requests[retry.id] = retry
+            pump()
+            return
+        }
+
+        let failure: SendFailure?
+        do {
+            let response = try await transport.send(makeURLRequest(for: request), body: body)
+            failure = classify(response)
+        } catch {
+            failure = SendFailure(error)
+        }
+
+        // Memory is updated only after the store, so the request counts as in flight until its
+        // outcome is on disk.
+        if let failure {
+            await handle(failure, for: request)
+        } else {
+            // If this fails, the request is sent again after relaunch. The idempotency key keeps that
+            // retry from creating a duplicate on the server.
+            try? await store.remove(id: request.id)
+            requests[request.id] = nil
+        }
+        pump()
+    }
+
+    private func handle(_ failure: SendFailure, for request: QueuedRequest) async {
+        var updated = request
+        updated.lastFailure = failure
+        let now = clock.now
+        switch configuration.retryPolicy.decision(for: failure, request: request, now: now) {
+        case .retry(let delay):
+            updated.state = .pending
+            updated.nextAttemptAt = now.addingTimeInterval(delay)
+        case .deadLetter:
+            updated.state = .deadLettered
+            updated.nextAttemptAt = nil
+        }
+        // If this fails, the stored request still says in flight, so it is retried after relaunch.
+        try? await store.update(updated)
+        requests[updated.id] = updated
+    }
+
+    private func classify(_ response: HTTPResponse) -> SendFailure? {
+        guard !(200..<300).contains(response.statusCode) else { return nil }
+        var retryAfter: TimeInterval?
+        if response.statusCode == 429 || response.statusCode == 503,
+            let value = response.value(forHeader: "Retry-After")
+        {
+            retryAfter = RetryAfter.parse(value, now: clock.now)
+        }
+        return .http(statusCode: response.statusCode, retryAfter: retryAfter)
+    }
+
+    private func makeURLRequest(for request: QueuedRequest) -> URLRequest {
+        var urlRequest = URLRequest(url: request.url)
+        urlRequest.httpMethod = request.method
+        urlRequest.allHTTPHeaderFields = request.headers
+        return urlRequest
+    }
+
+    // MARK: - Timing
+
+    private func scheduleWake(at date: Date?) {
+        guard date != wakeAt else { return }
+        wakeTask?.cancel()
+        wakeAt = date
+        guard let date else {
+            wakeTask = nil
+            return
+        }
+        wakeTask = Task { [clock] in
+            do {
+                try await clock.sleep(until: date)
+            } catch {
+                return
+            }
+            wake()
+        }
+    }
+
+    private func wake() {
+        wakeAt = nil
+        wakeTask = nil
+        pump()
+    }
+
+    // MARK: - Testing support
+
+    /// Runs the scheduler, then waits until nothing is in flight and nothing is due.
+    ///
+    /// Requests waiting for a future retry time do not count as work, so this returns while they
+    /// wait. Tests call it after advancing their clock.
+    func settle() async {
+        pump()
+        guard !isIdle else { return }
+        await withCheckedContinuation { idleWaiters.append($0) }
+    }
+
+    /// A snapshot of every request the queue holds, ordered by sequence.
+    func snapshot() -> [QueuedRequest] {
+        requests.values.sorted { $0.sequence < $1.sequence }
+    }
+
+    private var isIdle: Bool {
+        unpersisted.isEmpty && !requests.values.contains { $0.state == .inFlight }
+    }
+
+    private func resumeIdleWaitersIfIdle() {
+        guard isIdle, !idleWaiters.isEmpty else { return }
+        let waiters = idleWaiters
+        idleWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+}
+
+/// Errors thrown by ``Outbox``.
+public enum OutboxError: Error, Sendable, Hashable {
+    /// The request has no URL.
+    case missingURL
+    /// The request uses `httpBodyStream`, which cannot be saved. Use `httpBody` instead.
+    case bodyStreamNotSupported
+}
