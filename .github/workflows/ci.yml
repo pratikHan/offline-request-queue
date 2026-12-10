@@ -28,13 +28,16 @@ jobs:
       - name: Test
         run: swift test -Xswiftc -warnings-as-errors
 
-  build-ios:
+  test-ios:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build for iOS Simulator
+      - name: Test on iOS Simulator
         run: |
-          xcodebuild build \
+          udid=$(xcrun simctl list devices available -j \
+            | jq -r '[.devices | to_entries[] | select(.key | test("iOS")) | .value[] | select(.name | test("iPhone"))][0].udid')
+          echo "Using simulator $udid"
+          xcodebuild test \
             -scheme Outbox \
-            -destination 'generic/platform=iOS Simulator' \
+            -destination "id=$udid" \
             SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
