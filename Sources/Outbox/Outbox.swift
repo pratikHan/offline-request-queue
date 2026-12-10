@@ -23,19 +23,43 @@ public actor Outbox {
         /// Header that carries each request's idempotency key, or `nil` to not send one (FR-6).
         public var idempotencyHeaderName: String?
 
+        /// Headers removed before a request is written to disk, matched case-insensitively (FR-20).
+        /// Credentials should be added at send time by ``adapter`` instead.
+        public var strippedHeaders: Set<String>
+
+        /// Runs just before every send attempt, including retries, and returns the request to send.
+        /// Use it to add a fresh access token (FR-19).
+        ///
+        /// If it throws, the attempt is not made and the queue pauses until ``Outbox/resume()``.
+        public var adapter: RequestAdapter?
+
+        /// Called when a request gets `401 Unauthorized`. Refresh the credentials the ``adapter``
+        /// adds, then return; the request is sent once more with the new credentials.
+        ///
+        /// If it throws, for example because the user signed out, the queue pauses until
+        /// ``Outbox/resume()``. Concurrent `401`s share one call. Without a handler, `401` is
+        /// treated as a permanent failure.
+        public var refreshCredentials: CredentialRefresher?
+
         /// Creates a configuration.
         public init(
             retryPolicy: any RetryPolicy = .exponential(),
             maxConcurrentRequests: Int = 4,
             laneFailurePolicy: LaneFailurePolicy = .stopLane,
             networkPolicy: NetworkPolicy = NetworkPolicy(),
-            idempotencyHeaderName: String? = "Idempotency-Key"
+            idempotencyHeaderName: String? = "Idempotency-Key",
+            strippedHeaders: Set<String> = ["Authorization", "Cookie"],
+            adapter: RequestAdapter? = nil,
+            refreshCredentials: CredentialRefresher? = nil
         ) {
             self.retryPolicy = retryPolicy
             self.maxConcurrentRequests = maxConcurrentRequests
             self.laneFailurePolicy = laneFailurePolicy
             self.networkPolicy = networkPolicy
             self.idempotencyHeaderName = idempotencyHeaderName
+            self.strippedHeaders = strippedHeaders
+            self.adapter = adapter
+            self.refreshCredentials = refreshCredentials
         }
     }
 
@@ -63,6 +87,14 @@ public actor Outbox {
     private var monitorTask: Task<Void, Never>?
     /// Hosts that answered with `Retry-After`, and when each may be contacted again.
     private var pausedHosts: [String: Date] = [:]
+    /// Whether sending is paused until the app supplies credentials and calls ``resume()``.
+    public private(set) var isPausedForAuthentication = false
+    /// Counts successful credential refreshes. A `401` for a request sent before the latest
+    /// refresh is retried without refreshing again.
+    private var credentialGeneration = 0
+    private var refreshTask: Task<Void, any Error>?
+    /// Requests already resent once after a `401`. Another `401` for them is a real failure.
+    private var retriedAfterUnauthorized: Set<UUID> = []
 
     /// Delay before retrying a request whose state could not be written to disk.
     private static let storeFailureRetryDelay: TimeInterval = 5
@@ -164,7 +196,7 @@ public actor Outbox {
             metadata: metadata,
             method: request.httpMethod ?? "GET",
             url: url,
-            headers: request.allHTTPHeaderFields ?? [:]
+            headers: persistableHeaders(of: request)
         )
         nextSequence += 1
         requests[queued.id] = queued
@@ -193,6 +225,17 @@ public actor Outbox {
         unpersisted.remove(queued.id)
         pump()
         return queued.id
+    }
+
+    /// Resumes sending after a pause for authentication, for example once the user signs in again.
+    public func resume() {
+        isPausedForAuthentication = false
+        pump()
+    }
+
+    private func persistableHeaders(of request: URLRequest) -> [String: String] {
+        let stripped = Set(configuration.strippedHeaders.map { $0.lowercased() })
+        return (request.allHTTPHeaderFields ?? [:]).filter { !stripped.contains($0.key.lowercased()) }
     }
 
     // MARK: - Loading
@@ -274,7 +317,7 @@ public actor Outbox {
     /// returns. Retries that come due meanwhile simply wait for it.
     private func pump() {
         guard isLoaded else { return }
-        guard isNetworkUsable else {
+        guard isNetworkUsable, !isPausedForAuthentication else {
             scheduleWake(at: nil)
             resumeIdleWaitersIfIdle()
             return
@@ -314,16 +357,38 @@ public actor Outbox {
             return
         }
 
-        let failure: SendFailure?
-        do {
-            let response = try await transport.send(makeURLRequest(for: request), body: body)
-            failure = classify(response)
-        } catch {
-            failure = SendFailure(error)
+        var urlRequest = makeURLRequest(for: request)
+        let generation = credentialGeneration
+        if let adapter = configuration.adapter {
+            do {
+                urlRequest = try await adapter(urlRequest)
+            } catch {
+                // No credentials, so nothing can be sent. This is not the request's fault, so the
+                // attempt is not counted.
+                await pauseForAuthentication(restoring: previous)
+                return
+            }
         }
 
-        // Memory is updated only after the store, so the request counts as in flight until its
-        // outcome is on disk.
+        let response: HTTPResponse
+        do {
+            response = try await transport.send(urlRequest, body: body)
+        } catch {
+            await finish(request, failure: SendFailure(error))
+            return
+        }
+
+        if response.statusCode == 401, await handleUnauthorized(request, sentWithGeneration: generation) {
+            return
+        }
+        await finish(request, failure: classify(response))
+    }
+
+    /// Records the outcome of an attempt, then looks for more work.
+    ///
+    /// Memory is updated only after the store, so the request counts as in flight until its outcome
+    /// is on disk.
+    private func finish(_ request: QueuedRequest, failure: SendFailure?) async {
         if let failure {
             await handle(failure, for: request)
         } else {
@@ -331,7 +396,65 @@ public actor Outbox {
             // retry from creating a duplicate on the server.
             try? await store.remove(id: request.id)
             requests[request.id] = nil
+            retriedAfterUnauthorized.remove(request.id)
         }
+        pump()
+    }
+
+    /// Refreshes credentials after a `401` and queues the request to be sent once more.
+    ///
+    /// - Returns: `false` if the `401` should be handled as an ordinary failure: there is no refresh
+    ///   handler, or the request already got a `401` after a refresh.
+    private func handleUnauthorized(_ request: QueuedRequest, sentWithGeneration generation: Int) async -> Bool {
+        guard let refresh = configuration.refreshCredentials,
+            !retriedAfterUnauthorized.contains(request.id)
+        else {
+            retriedAfterUnauthorized.remove(request.id)
+            return false
+        }
+        retriedAfterUnauthorized.insert(request.id)
+
+        var retry = request
+        retry.state = .pending
+        retry.nextAttemptAt = nil
+        retry.lastFailure = .http(statusCode: 401, retryAfter: nil)
+
+        if generation == credentialGeneration {
+            do {
+                try await refreshCredentials(using: refresh)
+            } catch {
+                await pauseForAuthentication(restoring: retry)
+                return true
+            }
+        }
+        try? await store.update(retry)
+        requests[retry.id] = retry
+        pump()
+        return true
+    }
+
+    /// Runs `refresh`, or waits for a refresh that is already running.
+    private func refreshCredentials(using refresh: @escaping CredentialRefresher) async throws {
+        if let refreshTask {
+            return try await refreshTask.value
+        }
+        let task = Task { try await refresh() }
+        refreshTask = task
+        defer { refreshTask = nil }
+        try await task.value
+        credentialGeneration += 1
+    }
+
+    /// Puts `request` back in the queue as pending and stops sending until ``resume()``.
+    ///
+    /// The request gets a fresh `401` allowance, since the app will supply new credentials.
+    private func pauseForAuthentication(restoring request: QueuedRequest) async {
+        isPausedForAuthentication = true
+        retriedAfterUnauthorized.remove(request.id)
+        var pending = request
+        pending.state = .pending
+        try? await store.update(pending)
+        requests[pending.id] = pending
         pump()
     }
 
